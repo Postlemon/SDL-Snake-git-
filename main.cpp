@@ -6,19 +6,34 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3_ttf/SDL_ttf.h>
+#include <string>
 #define WIDTH 800
 #define HEIGHT 600
 #define CELLSIZE 20
 using namespace std;
+SDL_AudioSpec spec;
+Uint8 *buff = nullptr;
+Uint32 len = 0;
+SDL_AudioSpec gameendspec;
+SDL_AudioSpec deviceSpec;
+Uint8 *gameendbuff = nullptr;
+Uint32 gameendlen = 0;
+SDL_AudioDeviceID audioDevice = 0;
+SDL_AudioStream *stream = nullptr;
+SDL_AudioStream *gameendstream = nullptr;
 float movementSpeed = 100.0f;
 uint32_t OldTime = 0;
 uint32_t NewTime = 0;
+uint32_t foodSpawnTimer = 0;
+const uint32_t foodSpawnDelay = 2000;
 uint32_t interval = 2000;
 uint32_t calctime = 0;
 float DeltaTime = 0.0f;
 int score = 0;
+int prevscore = 0;
+int cycle = 0;
 uint32_t moveTimer = 0;
-const uint32_t moveDelay = 50;
+const uint32_t moveDelay = 75;
 struct colors
 {
     int r;
@@ -27,8 +42,9 @@ struct colors
     int a;
 };
 colors bgColor = {0, 0, 0, 255};
-colors bgColorGameOver = {0, 0, 0, 100};
+colors bgColorGameOver = {0, 0, 0, 255};
 colors textColor = {255, 255, 255, 255};
+string winText = "Your Final Score ";
 struct dimensions
 {
     float x;
@@ -57,7 +73,7 @@ struct windowInit
     SDL_Window *pwindow;
     windowInit()
     {
-        if (!SDL_Init(SDL_INIT_VIDEO))
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
         {
             cout << "SDL_Init Error: " << SDL_GetError() << endl;
             SDL_Quit();
@@ -65,10 +81,29 @@ struct windowInit
         pwindow = SDL_CreateWindow("Snake Game", WIDTH, HEIGHT, SDL_WINDOW_OPENGL);
     }
 };
+struct soundInit
+{
+    soundInit()
+    {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+        {
+            cout << "SDL_Init Error: " << SDL_GetError() << endl;
+            SDL_Quit();
+        }
+    }
+};
+
+struct destroysoundInit
+{
+    destroysoundInit()
+    {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+};
+
 
 struct textInit
 {
-    SDL_Window *pwindow;
     textInit()
     {
         if (!TTF_Init())
@@ -76,7 +111,6 @@ struct textInit
             cout << "TTF_Init Error: " << SDL_GetError() << endl;
             SDL_Quit();
         }
-        pwindow = SDL_CreateWindow("Snake Game", WIDTH, HEIGHT, SDL_WINDOW_OPENGL);
     }
 };
 struct windowDestroy
@@ -99,24 +133,6 @@ struct renderer
     }
 };
 
-struct gameoverrenderer
-{
-    SDL_Renderer *pgrenderer;
-    gameoverrenderer(SDL_Window *win)
-    {
-        pgrenderer = SDL_CreateRenderer(win, nullptr);
-    }
-};
-
-struct destroyGameOverRenderer
-{
-    SDL_Renderer *pgrenderer;
-    destroyGameOverRenderer(SDL_Renderer *renderer)
-    {
-        pgrenderer = renderer;
-        SDL_DestroyRenderer(pgrenderer);
-    }
-};
 struct destroyRenderer
 {
     SDL_Renderer *prenderer;
@@ -127,6 +143,12 @@ struct destroyRenderer
     }
 };
 SDL_FRect rectangles(SDL_Renderer *renderer, dimensions dim)
+{
+    SDL_FRect rect{dim.x, dim.y, dim.w, dim.h};
+    return rect;
+}
+
+SDL_FRect snakeRectangles(SDL_Renderer *renderer, dimensions dim)
 {
     SDL_FRect rect{dim.x, dim.y, dim.w, dim.h};
     return rect;
@@ -151,7 +173,7 @@ SDL_FRect snakebody(SDL_Renderer *renderer, SDL_FRect *head)
 {
     SnakeHead snake;
 
-    SDL_FRect bodyRect = rectangles(
+    SDL_FRect bodyRect = snakeRectangles(
         renderer,
         dimensions{
             head->x,
@@ -161,16 +183,79 @@ SDL_FRect snakebody(SDL_Renderer *renderer, SDL_FRect *head)
 
     return bodyRect;
 }
+windowInit win;
+SDL_Renderer *prenderer;
+TTF_Font *font = nullptr;
 void renderBg(SDL_Renderer *renderer)
 {
     SDL_SetRenderDrawColor(renderer, bgColor.r, bgColor.g, bgColor.b, bgColor.a);
     SDL_RenderClear(renderer);
 }
+void renderText(SDL_Renderer *renderer, string displayText, float plusHeight, float fontSize, string fontFamily, SDL_Color color)
+{
+    font = TTF_OpenFont(fontFamily.c_str(), fontSize);
+    // SDL_Color color = {255, 255, 255, 255};
+    // string gameOver = "game over "+to_string(score);
+
+    SDL_Surface *surface = TTF_RenderText_Blended(font, displayText.c_str(), 0, color);
+
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
+
+    float textWidth = (float)surface->w;
+    float textHeight = (float)surface->h;
+
+    SDL_FRect rect = {WIDTH / 2.0f - textWidth / 2.0f, (HEIGHT / 2.0f - textHeight) + plusHeight / 2.0f, textWidth, textHeight};
+
+    SDL_RenderTexture(renderer, texture, NULL, &rect);
+
+    SDL_DestroySurface(surface);
+    SDL_DestroyTexture(texture);
+}
+void loadAudioAte()
+{
+    if (!SDL_LoadWAV("./ate.wav", &spec, &buff, &len))
+    {
+        cout << "WAV Load Error: " << SDL_GetError() << endl;
+    }
+    else
+    {
+        cout << "Loaded Audio Spec: " << spec.format << " | " << spec.channels << " ch | " << spec.freq << "Hz" << endl;
+        audioDevice = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+        deviceSpec = spec;
+        stream = SDL_CreateAudioStream(&spec, &deviceSpec);
+        SDL_BindAudioStream(audioDevice, stream);
+        SDL_ResumeAudioDevice(audioDevice);
+    }
+    
+}
+void loadAudioGameEnd()
+{
+    if (!SDL_LoadWAV("./hit.wav", &gameendspec, &gameendbuff, &gameendlen))
+    {
+        cout << "WAV Load Error: " << SDL_GetError() << endl;
+    }
+    else
+    {
+        gameendstream = SDL_CreateAudioStream(&gameendspec, &deviceSpec);
+        SDL_BindAudioStream(audioDevice, gameendstream);
+        SDL_ResumeAudioDevice(audioDevice);
+    }
+    
+}
+void playAudio(int type)
+{
+        SDL_PutAudioStreamData(stream, buff, len);
+        SDL_FlushAudioStream(stream);   
+}
+void playAudioGameEnd()
+{ 
+        SDL_PutAudioStreamData(gameendstream , gameendbuff, gameendlen);
+        SDL_FlushAudioStream(gameendstream);  
+}
 void renderBgGameOver(SDL_Renderer *renderer)
 {
     SDL_SetRenderDrawColor(renderer, bgColorGameOver.r, bgColorGameOver.g, bgColorGameOver.b, bgColorGameOver.a);
     SDL_RenderClear(renderer);
-    SDL_RenderPresent(renderer);
 }
 
 void render(SDL_Renderer *renderer, SDL_FRect *rect, colors color)
@@ -245,38 +330,40 @@ void bodyIterator(vector<SDL_FRect> &body, float headX, float headY, int directi
 
 int mainGameLoop(windowInit win)
 {
+
     SDL_KeyboardEvent keyEvent;
     bool game = true;
     int direction = 0;
     float speed = 0.0f;
     SDL_Event event;
-    renderer renderer(win.pwindow);
-    SDL_FRect psnakeHead = snakeHead(renderer.prenderer);
-    // SDL_FRect foodSingle = foodRect(renderer.prenderer);
+    SDL_FRect psnakeHead = snakeHead(prenderer);
+    // SDL_FRect foodSingle = foodRect(prenderer);
     int foodFound;
     int bodyhit;
     int borderHit;
+    score = 0;
+    moveTimer = 0;
+    foodSpawnTimer = 0;
+    OldTime = SDL_GetTicks();
+    bool alive = true;
     float oldHeadX = 0.0f;
     float oldHeadY = 0.0f;
-    OldTime = SDL_GetTicks();
     vector<SDL_FRect> food;
     vector<SDL_FRect> body;
-    food.push_back(foodRect(renderer.prenderer));
+    food.push_back(foodRect(prenderer));
+    cout << "snake food size" << food.size();
 
-    while (game)
-    {
+    while (game){
         NewTime = SDL_GetTicks();
-        while (SDL_PollEvent(&event))
-        {
-            if (event.type == SDL_EVENT_QUIT)
-            {
+        DeltaTime = NewTime - OldTime;
+        while (SDL_PollEvent(&event)){
+            if (event.type == SDL_EVENT_QUIT){
                 game = false;
+                return 0;
             }
-            if (event.type == SDL_EVENT_KEY_DOWN)
-            {
+            if (event.type == SDL_EVENT_KEY_DOWN){
                 keyEvent = event.key;
-                switch (keyEvent.scancode)
-                {
+                switch (keyEvent.scancode){
                 case SDL_SCANCODE_W:
                     if (direction != 0)
                         direction = 1;
@@ -297,28 +384,21 @@ int mainGameLoop(windowInit win)
                 default:
                     break;
                 }
-
-                if (keyEvent.scancode == SDL_SCANCODE_R)
-                {
-                    destroyRenderer destroy(renderer.prenderer);
-                    return 1;
-                }
             }
         }
-        renderBg(renderer.prenderer);
+        renderBg(prenderer);
         oldHeadX = psnakeHead.x;
         oldHeadY = psnakeHead.y;
         // float delta = velocityCalc(NewTime);
         moveTimer += NewTime - OldTime;
+        foodSpawnTimer += DeltaTime;
         OldTime = NewTime;
-        if (moveTimer >= moveDelay)
-        {
+        if (moveTimer >= moveDelay){
             moveTimer = 0;
 
             float oldHeadX = psnakeHead.x;
             float oldHeadY = psnakeHead.y;
-            switch (direction)
-            {
+            switch (direction){
             case 0:
                 psnakeHead.y += CELLSIZE;
                 break;
@@ -336,32 +416,38 @@ int mainGameLoop(windowInit win)
             bodyhit = bodyCollisionIterator(body, &psnakeHead);
             borderHit = HeadWallCollision(&psnakeHead);
 
-            if (bodyhit != -1 || borderHit != -1)
-            {
-                cout<<"Game Over! Your score: " << score << endl;
-                destroyRenderer destroy(renderer.prenderer);
+            if (bodyhit != -1 || borderHit != -1){
+                // cout<<"Game Over! Your score: " << score << endl;
+                playAudioGameEnd();
+                prevscore = score;
+                score = 0;
+                food.clear();
+                body.clear();
+
+                // destroyRenderer destroy(prenderer);
                 return 1;
             }
         }
 
-        if (NewTime > interval)
-        {
-            food.push_back(foodRect(renderer.prenderer));
+        if (foodSpawnTimer >= foodSpawnDelay){
+            food.push_back(foodRect(prenderer));
+            cout << "rendering";
             interval += 2000;
+            foodSpawnTimer = 0;
         }
-        for (auto &f : food)
-        {
-            render(renderer.prenderer, &f, colors{255, 0, 0, 255});
+        for (auto &f : food){
+            // cout<<"rendering";
+            render(prenderer, &f, colors{255, 0, 0, 255});
         }
 
         foodFound = foodIterator(food, &psnakeHead);
 
-        if (foodFound != -1)
-        {
+        if (foodFound != -1){
+            playAudio(0);
             food.erase(food.begin() + foodFound);
             if (body.empty())
             {
-                body.push_back(snakebody(renderer.prenderer, &psnakeHead));
+                body.push_back(snakebody(prenderer, &psnakeHead));
             }
             else
             {
@@ -370,51 +456,116 @@ int mainGameLoop(windowInit win)
             score += 10;
         }
 
-        render(renderer.prenderer, &psnakeHead, colors{0, 255, 0, 255});
+        render(prenderer, &psnakeHead, colors{0, 255, 0, 255});
 
-        for (auto &b : body)
-        {
-            render(renderer.prenderer, &b, colors{0, 0, 255, 255});
+        for (auto &b : body){
+            render(prenderer, &b, colors{0, 0, 255, 255});
         }
 
-        SDL_RenderPresent(renderer.prenderer);
+        SDL_RenderPresent(prenderer);
     }
-    destroyRenderer destroy(renderer.prenderer);
 
     return 0;
 }
 
+int gameEndLoop(windowInit win)
+{
+    SDL_KeyboardEvent keyEvent;
+    SDL_Event eventpaused;
+    SDL_Event event;
+    SDL_KeyboardEvent keyEvent1;
+    int result;
+    // SDL_FRect foodSingle = foodRect(prenderer);
+
+    bool pause = true;
+    while (pause)
+    {
+        SDL_SetRenderDrawColor(prenderer, 0, 0, 0, 255);
+        SDL_RenderClear(prenderer);
+        while (SDL_PollEvent(&event))
+        {
+            if (event.type == SDL_EVENT_QUIT)
+            {
+                pause = false;
+                return 0;
+            }
+            if (event.type == SDL_EVENT_KEY_DOWN)
+            {
+                keyEvent1 = event.key;
+                if (keyEvent1.scancode == SDL_SCANCODE_SPACE)
+                {
+                    SDL_SetRenderDrawColor(prenderer, 0, 0, 0, 255);
+                    SDL_RenderClear(prenderer);
+                    result = mainGameLoop(win);
+                    if (result == 0)
+                    {
+                        return 0;
+                    }
+                }
+                if (keyEvent1.scancode == SDL_SCANCODE_ESCAPE)
+                {
+                    pause = false;
+                }
+            }
+        }
+        // renderBgGameOver(prenderer);
+        SDL_SetRenderDrawColor(prenderer, 0, 0, 0, 255);
+        SDL_RenderClear(prenderer);
+        renderText(prenderer, "GAME OVER", 0.0f, 32.0f, "./Game Paused DEMO.otf", {255, 255, 255, 255});
+        renderText(prenderer, "Your Final Score - " + to_string(prevscore), 50.0f, 25.0f, "./PixelPurl.ttf", {255, 255, 255, 255});
+        renderText(prenderer, "Press space to continue or esc to exit", 100.0f, 16.0f, "./PixelPurl.ttf", {128, 128, 128, 255});
+        SDL_RenderPresent(prenderer);
+    }
+
+    return 0;
+}
 
 int main(int argsc, char *argsv[])
 {
-    windowInit win;
-    int result = mainGameLoop(win);
+    textInit text;
+    //soundInit soundInit;
+    font = TTF_OpenFont("./PixelPurl.ttf", 32);
     SDL_Event event;
     SDL_KeyboardEvent keyEvent;
     bool waiting = true;
+    renderer renderer(win.pwindow);
+    prenderer = renderer.prenderer;
+    loadAudioAte();
+    loadAudioGameEnd();
+    if(audioDevice != 0)
+    {
+        SDL_ResumeAudioDevice(audioDevice);
+    }
+    int result = mainGameLoop(win);
     if (result == 1)
     {
-        while (waiting)
-        {
-            while (SDL_PollEvent(&event))
-            {
-                if (event.type == SDL_EVENT_QUIT)
-                {
-                    waiting = false;
-                }
-                if (event.type == SDL_EVENT_KEY_DOWN)
-                {
-                    keyEvent = event.key;
-                    if (keyEvent.scancode == SDL_SCANCODE_SPACE)
-                    {
-                        result = mainGameLoop(win);
-                    }
-                }
-                //gameEndLoop(win);
-            }
-            // result = mainGameLoop(win);
-        }
+        SDL_SetRenderDrawColor(prenderer, 0, 0, 0, 255);
+        SDL_RenderClear(prenderer);
+        gameEndLoop(win); // result = mainGameLoop(win);
     }
-    windowDestroy destroy(win.pwindow);
+    if (result == 0)
+    {
+        TTF_CloseFont(font);
+
+        SDL_DestroyRenderer(prenderer);
+        SDL_DestroyWindow(win.pwindow);
+
+        TTF_Quit();
+        SDL_Quit();
+        return 0;
+    }
+    if (stream)
+        SDL_DestroyAudioStream(stream);
+    if (audioDevice)
+        SDL_CloseAudioDevice(audioDevice);
+    if (buff)
+        SDL_free(buff);
+    TTF_CloseFont(font);
+    //destroysoundInit destroysoundInit;
+    SDL_DestroyRenderer(prenderer);
+    SDL_DestroyWindow(win.pwindow);
+
+    TTF_Quit();
+    SDL_Quit();
     return 0;
 }
